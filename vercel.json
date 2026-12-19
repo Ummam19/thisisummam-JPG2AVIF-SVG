@@ -1,0 +1,9 @@
+{
+  "installCommand": "npm install --omit=dev --no-audit --no-fund",
+  "rewrites": [
+    { "source": "/jpg2avif-svg/assets/:path*", "destination": "/assets/:path*" },
+    { "source": "/jpg2avif-svg/favicon.svg", "destination": "/favicon.svg" },
+    { "source": "/jpg2avif-svg/__grok/:path*", "destination": "/__grok/:path*" },
+    { "source": "/jpg2avif-svg/click.mp3", "destination": "/click.mp3" }
+  ]
+}
