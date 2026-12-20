@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Download, Moon, RefreshCw, Sun } from "lucide-react";
+import { Download, Link2, Moon, RefreshCw, RotateCcw, Sun, Unlink2 } from "lucide-react";
 import {
   convertJpeg,
   downloadBlob,
@@ -8,17 +8,41 @@ import {
   outputName,
   type ConvertedImage,
   type OutputFormat,
+  type ResizeOptions,
 } from "@/lib/convert";
 
 type Theme = "dark" | "light";
 type Phase = "idle" | "converting" | "done" | "error";
+type RatioPreset = "original" | "1:1" | "1:2" | "2:1" | "4:3" | "16:9" | "9:16" | "free";
 
 type SourceFile = {
   file: File;
   url: string;
+  width: number;
+  height: number;
 };
 
 const READY = "Output Preview / Ready for conversion";
+
+const RATIO_OPTIONS: { id: RatioPreset; label: string; value?: number }[] = [
+  { id: "original", label: "Asli" },
+  { id: "1:1", label: "1:1", value: 1 },
+  { id: "1:2", label: "1:2", value: 1 / 2 },
+  { id: "2:1", label: "2:1", value: 2 },
+  { id: "4:3", label: "4:3", value: 4 / 3 },
+  { id: "16:9", label: "16:9", value: 16 / 9 },
+  { id: "9:16", label: "9:16", value: 9 / 16 },
+  { id: "free", label: "Bebas" },
+];
+
+function getActiveRatio(preset: RatioPreset, src: SourceFile | null): number | null {
+  if (preset === "free") return null;
+  if (preset === "original") {
+    return src && src.height > 0 ? src.width / src.height : 1;
+  }
+  const found = RATIO_OPTIONS.find((item) => item.id === preset);
+  return found?.value ?? null;
+}
 
 function FileGlyph() {
   return (
@@ -42,13 +66,17 @@ function FileGlyph() {
 }
 
 export function Converter() {
-  const [format, setFormat] = useState<OutputFormat>("avif");
+  const [format, setFormat] = useState<OutputFormat>("svg");
   const [theme, setTheme] = useState<Theme>("dark");
   const [source, setSource] = useState<SourceFile | null>(null);
   const [result, setResult] = useState<ConvertedImage | null>(null);
   const [phase, setPhase] = useState<Phase>("idle");
   const [message, setMessage] = useState(READY);
   const [hot, setHot] = useState(false);
+
+  const [widthInput, setWidthInput] = useState("");
+  const [heightInput, setHeightInput] = useState("");
+  const [ratioPreset, setRatioPreset] = useState<RatioPreset>("original");
 
   const sourceRef = useRef<SourceFile | null>(null);
   const resultRef = useRef<ConvertedImage | null>(null);
@@ -83,6 +111,14 @@ export function Converter() {
     });
   }
 
+  function markDirty() {
+    clearResult();
+    if (phase !== "converting") {
+      setPhase("idle");
+      setMessage(READY);
+    }
+  }
+
   function takeFile(file: File | undefined) {
     if (!file) return;
     if (!isJpeg(file)) {
@@ -90,13 +126,26 @@ export function Converter() {
       setMessage("Hanya file JPG yang didukung.");
       return;
     }
+    const url = URL.createObjectURL(file);
     setSource((prev) => {
       if (prev) URL.revokeObjectURL(prev.url);
-      return { file, url: URL.createObjectURL(file) };
+      return { file, url, width: 0, height: 0 };
     });
     clearResult();
     setPhase("idle");
     setMessage(READY);
+
+    const img = new Image();
+    img.onload = () => {
+      if (sourceRef.current?.url !== url) return;
+      const w = img.naturalWidth;
+      const h = img.naturalHeight;
+      setSource({ file, url, width: w, height: h });
+      setRatioPreset("original");
+      setWidthInput(String(w));
+      setHeightInput(String(h));
+    };
+    img.src = url;
   }
 
   function chooseFormat(next: OutputFormat) {
@@ -107,6 +156,53 @@ export function Converter() {
     setMessage(READY);
   }
 
+  function onWidthChange(raw: string) {
+    setWidthInput(raw);
+    const w = Number(raw);
+    const ratio = getActiveRatio(ratioPreset, source);
+    if (ratio && raw !== "" && Number.isFinite(w) && w > 0) {
+      setHeightInput(String(Math.max(1, Math.round(w / ratio))));
+    }
+    markDirty();
+  }
+
+  function onHeightChange(raw: string) {
+    setHeightInput(raw);
+    const h = Number(raw);
+    const ratio = getActiveRatio(ratioPreset, source);
+    if (ratio && raw !== "" && Number.isFinite(h) && h > 0) {
+      setWidthInput(String(Math.max(1, Math.round(h * ratio))));
+    }
+    markDirty();
+  }
+
+  function chooseRatio(next: RatioPreset) {
+    setRatioPreset(next);
+    const ratio = getActiveRatio(next, source);
+    if (ratio) {
+      const w = Number(widthInput);
+      const h = Number(heightInput);
+      if (widthInput !== "" && Number.isFinite(w) && w > 0) {
+        setHeightInput(String(Math.max(1, Math.round(w / ratio))));
+      } else if (heightInput !== "" && Number.isFinite(h) && h > 0) {
+        setWidthInput(String(Math.max(1, Math.round(h * ratio))));
+      }
+    }
+    markDirty();
+  }
+
+  function toggleLock() {
+    chooseRatio(ratioPreset === "free" ? "original" : "free");
+  }
+
+  function resetSize() {
+    if (!source || source.width <= 0 || source.height <= 0) return;
+    setRatioPreset("original");
+    setWidthInput(String(source.width));
+    setHeightInput(String(source.height));
+    markDirty();
+  }
+
   async function onConvert() {
     if (!source) {
       setPhase("error");
@@ -114,11 +210,31 @@ export function Converter() {
       return;
     }
     if (phase === "converting") return;
+
+    let resize: ResizeOptions | undefined;
+    if (widthInput !== "" || heightInput !== "") {
+      const w = Math.round(Number(widthInput));
+      const h = Math.round(Number(heightInput));
+      if (
+        !Number.isFinite(w) ||
+        !Number.isFinite(h) ||
+        w < 1 ||
+        h < 1 ||
+        w > 8192 ||
+        h > 8192
+      ) {
+        setPhase("error");
+        setMessage("Ukuran piksel harus antara 1 sampai 8192 px.");
+        return;
+      }
+      resize = { width: w, height: h };
+    }
+
     setPhase("converting");
     setMessage(`Converting to ${format.toUpperCase()}…`);
     clearResult();
     try {
-      const converted = await convertJpeg(source.file, format);
+      const converted = await convertJpeg(source.file, format, resize);
       setResult(converted);
       setPhase("done");
       const saved =
@@ -138,6 +254,8 @@ export function Converter() {
     if (!result || !source) return;
     downloadBlob(result.blob, outputName(source.file.name, format));
   }
+
+  const isLocked = ratioPreset !== "free";
 
   return (
     <main className="app">
@@ -219,7 +337,9 @@ export function Converter() {
               <>
                 <img className="shot" src={source.url} alt="" />
                 <p className="file-meta">
-                  {source.file.name} · {formatBytes(source.file.size)}
+                  {source.file.name}
+                  {source.width > 0 ? ` · ${source.width}×${source.height} px` : ""} ·{" "}
+                  {formatBytes(source.file.size)}
                 </p>
                 <p className="browse-line">atau Browse File</p>
               </>
@@ -251,6 +371,80 @@ export function Converter() {
             <p className={phase === "error" ? "output-caption is-error" : "output-caption"} aria-live="polite">
               {message}
             </p>
+          </div>
+        </div>
+      </section>
+
+      <section className="resize-bar" aria-label="Pengaturan ukuran piksel dan rasio">
+        <div className="resize-head">
+          <span className="resize-title">Ukuran &amp; Rasio</span>
+          {source && source.width > 0 && (
+            <span className="resize-orig">
+              Asli: {source.width}×{source.height} px
+            </span>
+          )}
+        </div>
+
+        <div className="resize-row">
+          <div className="resize-inputs">
+            <label className="resize-field">
+              <span>Lebar (px)</span>
+              <input
+                type="number"
+                className="resize-input"
+                min={1}
+                max={8192}
+                placeholder="Lebar"
+                value={widthInput}
+                onChange={(event) => onWidthChange(event.target.value)}
+              />
+            </label>
+            <button
+              type="button"
+              className={isLocked ? "ratio-lock is-active" : "ratio-lock"}
+              aria-pressed={isLocked}
+              aria-label={isLocked ? "Rasio terkunci" : "Rasio bebas"}
+              title={isLocked ? "Rasio terkunci" : "Rasio bebas"}
+              onClick={toggleLock}
+            >
+              {isLocked ? <Link2 size={16} strokeWidth={2.2} /> : <Unlink2 size={16} strokeWidth={2.2} />}
+            </button>
+            <label className="resize-field">
+              <span>Tinggi (px)</span>
+              <input
+                type="number"
+                className="resize-input"
+                min={1}
+                max={8192}
+                placeholder="Tinggi"
+                value={heightInput}
+                onChange={(event) => onHeightChange(event.target.value)}
+              />
+            </label>
+            <button
+              type="button"
+              className="resize-reset"
+              onClick={resetSize}
+              disabled={!source || source.width <= 0}
+              title="Kembalikan ke ukuran asli"
+            >
+              <RotateCcw size={15} strokeWidth={2.2} />
+              <span>Reset</span>
+            </button>
+          </div>
+
+          <div className="ratio-group" role="group" aria-label="Pilih rasio">
+            {RATIO_OPTIONS.map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                className={ratioPreset === item.id ? "ratio-btn is-active" : "ratio-btn"}
+                aria-pressed={ratioPreset === item.id}
+                onClick={() => chooseRatio(item.id)}
+              >
+                {item.label}
+              </button>
+            ))}
           </div>
         </div>
       </section>
