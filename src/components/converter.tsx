@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { flushSync } from "react-dom";
 import { Download, Link2, Moon, RefreshCw, RotateCcw, Sun, Unlink2 } from "lucide-react";
 import {
   convertJpeg,
@@ -20,6 +21,15 @@ type SourceFile = {
   url: string;
   width: number;
   height: number;
+};
+
+type ViewTransitionLike = {
+  ready: Promise<void>;
+  finished: Promise<void>;
+};
+
+type DocumentWithViewTransition = Document & {
+  startViewTransition?: (updateCallback: () => void) => ViewTransitionLike;
 };
 
 const READY = "Output Preview / Ready for conversion";
@@ -80,6 +90,7 @@ export function Converter() {
 
   const sourceRef = useRef<SourceFile | null>(null);
   const resultRef = useRef<ConvertedImage | null>(null);
+  const activeThemeTimerRef = useRef<number | null>(null);
   sourceRef.current = source;
   resultRef.current = result;
 
@@ -89,19 +100,104 @@ export function Converter() {
       stored === "light" || document.documentElement.classList.contains("light") ? "light" : "dark";
     setTheme(next);
     document.documentElement.classList.toggle("light", next === "light");
+    const metaTheme = document.querySelector('meta[name="theme-color"]');
+    if (metaTheme) {
+      metaTheme.setAttribute("content", next === "light" ? "#eef3fa" : "#000000");
+    }
   }, []);
 
   useEffect(() => {
     return () => {
       if (sourceRef.current) URL.revokeObjectURL(sourceRef.current.url);
       if (resultRef.current) URL.revokeObjectURL(resultRef.current.url);
+      if (activeThemeTimerRef.current !== null) {
+        window.clearTimeout(activeThemeTimerRef.current);
+      }
     };
   }, []);
 
-  function applyTheme(next: Theme) {
-    setTheme(next);
-    document.documentElement.classList.toggle("light", next === "light");
-    window.localStorage.setItem("ummam-theme", next);
+  function applyTheme(next: Theme, event?: ReactMouseEvent<HTMLButtonElement>) {
+    if (next === theme) return;
+
+    const doc = document as DocumentWithViewTransition;
+    const root = document.documentElement;
+    const prefersReducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    const commitTheme = () => {
+      setTheme(next);
+      root.classList.toggle("light", next === "light");
+      window.localStorage.setItem("ummam-theme", next);
+      const metaTheme = document.querySelector('meta[name="theme-color"]');
+      if (metaTheme) {
+        metaTheme.setAttribute("content", next === "light" ? "#eef3fa" : "#000000");
+      }
+    };
+
+    if (prefersReducedMotion) {
+      commitTheme();
+      return;
+    }
+
+    const rect = event?.currentTarget.getBoundingClientRect();
+    const x = rect ? rect.left + rect.width / 2 : window.innerWidth - 48;
+    const y = rect ? rect.top + rect.height / 2 : 40;
+    const maxRadius = Math.hypot(
+      Math.max(x, window.innerWidth - x),
+      Math.max(y, window.innerHeight - y),
+    );
+    const feather = Math.max(180, Math.round(maxRadius * 0.24));
+
+    root.style.setProperty("--theme-x", `${Math.round(x)}px`);
+    root.style.setProperty("--theme-y", `${Math.round(y)}px`);
+    root.style.setProperty("--theme-r-start", `${-feather}px`);
+    root.style.setProperty("--theme-r-end", `${Math.ceil(maxRadius + 24)}px`);
+    root.style.setProperty("--theme-feather", `${feather}px`);
+
+    if (activeThemeTimerRef.current !== null) {
+      window.clearTimeout(activeThemeTimerRef.current);
+      activeThemeTimerRef.current = null;
+    }
+
+    // Smooth radial-gradient reveal using View Transitions API (both dark -> light and light -> dark)
+    if (typeof doc.startViewTransition === "function") {
+      root.dataset.themeDirection = next === "light" ? "to-light" : "to-dark";
+      root.classList.add("is-theme-transitioning");
+
+      const transition = doc.startViewTransition(() => {
+        flushSync(commitTheme);
+      });
+
+      transition.finished
+        .catch(() => {})
+        .finally(() => {
+          root.classList.remove("is-theme-transitioning");
+          delete root.dataset.themeDirection;
+        });
+
+      return;
+    }
+
+    // Fallback smooth radial-gradient wave for browsers without View Transitions API
+    const wave = document.createElement("div");
+    wave.className =
+      next === "light" ? "theme-fallback-wave is-to-light" : "theme-fallback-wave is-to-dark";
+    wave.style.setProperty("--theme-x", `${Math.round(x)}px`);
+    wave.style.setProperty("--theme-y", `${Math.round(y)}px`);
+    wave.style.setProperty("--theme-wave-size", `${Math.ceil(maxRadius * 2.6)}px`);
+    document.body.appendChild(wave);
+
+    requestAnimationFrame(() => {
+      wave.classList.add("is-expanding");
+    });
+
+    window.setTimeout(() => {
+      commitTheme();
+    }, 180);
+
+    activeThemeTimerRef.current = window.setTimeout(() => {
+      wave.remove();
+      activeThemeTimerRef.current = null;
+    }, 820);
   }
 
   function clearResult() {
@@ -284,24 +380,29 @@ export function Converter() {
               SVG
             </button>
           </div>
-          <div className="theme-switch" role="group" aria-label="Tema">
+          <div
+            className={theme === "light" ? "theme-switch is-light" : "theme-switch"}
+            role="group"
+            aria-label="Tema"
+          >
+            <span className="theme-thumb" aria-hidden="true" />
             <button
               type="button"
               className={theme === "dark" ? "theme-btn is-active" : "theme-btn"}
               aria-pressed={theme === "dark"}
               aria-label="Mode gelap"
-              onClick={() => applyTheme("dark")}
+              onClick={(event) => applyTheme("dark", event)}
             >
-              <Moon size={18} strokeWidth={2} />
+              <Moon size={18} strokeWidth={2} className="theme-icon theme-icon-moon" />
             </button>
             <button
               type="button"
               className={theme === "light" ? "theme-btn is-active" : "theme-btn"}
               aria-pressed={theme === "light"}
               aria-label="Mode terang"
-              onClick={() => applyTheme("light")}
+              onClick={(event) => applyTheme("light", event)}
             >
-              <Sun size={18} strokeWidth={2} />
+              <Sun size={18} strokeWidth={2} className="theme-icon theme-icon-sun" />
             </button>
           </div>
         </div>
