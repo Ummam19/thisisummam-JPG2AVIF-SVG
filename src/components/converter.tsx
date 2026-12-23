@@ -389,8 +389,8 @@ export function Converter() {
     <main className="app">
       <header className="topbar">
         <div>
-          <h1 className="brand-name">Convert IMAGE to AVIF or SVG</h1>
-          <p className="brand-sub">thisisummam · 45+ format input (JPG, PNG, WebP, SVG, TIFF, PSD, HDR, QOI, dll.)</p>
+          <h1 className="brand-name">thisisummam</h1>
+          <p className="brand-sub">Convert IMAGE to AVIF or SVG</p>
         </div>
         <div className="controls">
           <span className="convert-label">Convert to:</span>
