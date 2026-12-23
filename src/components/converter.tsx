@@ -2,11 +2,14 @@ import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from 
 import { flushSync } from "react-dom";
 import { Download, Link2, Moon, RefreshCw, RotateCcw, Sun, Unlink2 } from "lucide-react";
 import {
-  convertJpeg,
+  ACCEPT_ATTRIBUTE,
+  convertImage,
   downloadBlob,
   formatBytes,
-  isJpeg,
+  getFormatLabel,
+  isSupportedImage,
   outputName,
+  preparePreview,
   type ConvertedImage,
   type OutputFormat,
   type ResizeOptions,
@@ -21,6 +24,7 @@ type SourceFile = {
   url: string;
   width: number;
   height: number;
+  formatLabel: string;
 };
 
 type ViewTransitionLike = {
@@ -90,6 +94,7 @@ export function Converter() {
 
   const sourceRef = useRef<SourceFile | null>(null);
   const resultRef = useRef<ConvertedImage | null>(null);
+  const loadTokenRef = useRef(0);
   const activeThemeTimerRef = useRef<number | null>(null);
   sourceRef.current = source;
   resultRef.current = result;
@@ -108,7 +113,7 @@ export function Converter() {
 
   useEffect(() => {
     return () => {
-      if (sourceRef.current) URL.revokeObjectURL(sourceRef.current.url);
+      if (sourceRef.current?.url) URL.revokeObjectURL(sourceRef.current.url);
       if (resultRef.current) URL.revokeObjectURL(resultRef.current.url);
       if (activeThemeTimerRef.current !== null) {
         window.clearTimeout(activeThemeTimerRef.current);
@@ -215,33 +220,56 @@ export function Converter() {
     }
   }
 
-  function takeFile(file: File | undefined) {
+  async function takeFile(file: File | undefined) {
     if (!file) return;
-    if (!isJpeg(file)) {
+    if (!isSupportedImage(file)) {
       setPhase("error");
-      setMessage("Hanya file JPG yang didukung.");
+      setMessage("Format file tidak dikenali sebagai gambar yang didukung.");
       return;
     }
-    const url = URL.createObjectURL(file);
-    setSource((prev) => {
-      if (prev) URL.revokeObjectURL(prev.url);
-      return { file, url, width: 0, height: 0 };
-    });
+
+    const token = ++loadTokenRef.current;
+    const formatLabel = getFormatLabel(file);
+
     clearResult();
     setPhase("idle");
-    setMessage(READY);
+    setMessage(`Membaca ${formatLabel}…`);
 
-    const img = new Image();
-    img.onload = () => {
-      if (sourceRef.current?.url !== url) return;
-      const w = img.naturalWidth;
-      const h = img.naturalHeight;
-      setSource({ file, url, width: w, height: h });
+    try {
+      const preview = await preparePreview(file);
+      if (loadTokenRef.current !== token) {
+        URL.revokeObjectURL(preview.url);
+        return;
+      }
+      setSource((prev) => {
+        if (prev?.url) URL.revokeObjectURL(prev.url);
+        return {
+          file,
+          url: preview.url,
+          width: preview.width,
+          height: preview.height,
+          formatLabel: preview.formatLabel,
+        };
+      });
       setRatioPreset("original");
-      setWidthInput(String(w));
-      setHeightInput(String(h));
-    };
-    img.src = url;
+      setWidthInput(String(preview.width));
+      setHeightInput(String(preview.height));
+      setMessage(READY);
+    } catch (error) {
+      if (loadTokenRef.current !== token) return;
+      setSource((prev) => {
+        if (prev?.url) URL.revokeObjectURL(prev.url);
+        return null;
+      });
+      setWidthInput("");
+      setHeightInput("");
+      setPhase("error");
+      setMessage(
+        error instanceof Error
+          ? error.message
+          : `Gagal membaca file ${formatLabel}.`,
+      );
+    }
   }
 
   function chooseFormat(next: OutputFormat) {
@@ -302,7 +330,7 @@ export function Converter() {
   async function onConvert() {
     if (!source) {
       setPhase("error");
-      setMessage("Drag & drop JPG file dulu, atau Browse File.");
+      setMessage("Drag & drop file gambar dulu, atau Browse File.");
       return;
     }
     if (phase === "converting") return;
@@ -330,7 +358,7 @@ export function Converter() {
     setMessage(`Converting to ${format.toUpperCase()}…`);
     clearResult();
     try {
-      const converted = await convertJpeg(source.file, format, resize);
+      const converted = await convertImage(source.file, format, resize);
       setResult(converted);
       setPhase("done");
       const saved =
@@ -340,9 +368,13 @@ export function Converter() {
       setMessage(
         `Output Preview / ${converted.width}×${converted.height} · ${formatBytes(converted.bytes)}${saved}`,
       );
-    } catch {
+    } catch (error) {
       setPhase("error");
-      setMessage("Konversi gagal. Coba file JPG lain.");
+      setMessage(
+        error instanceof Error
+          ? error.message
+          : "Konversi gagal. Coba file gambar lain.",
+      );
     }
   }
 
@@ -357,8 +389,8 @@ export function Converter() {
     <main className="app">
       <header className="topbar">
         <div>
-          <h1 className="brand-name">thisisummam</h1>
-          <p className="brand-sub">convert JPG to (AVIF or SVG)</p>
+          <h1 className="brand-name">Convert IMAGE to AVIF or SVG</h1>
+          <p className="brand-sub">thisisummam · 45+ format input (JPG, PNG, WebP, SVG, TIFF, PSD, HDR, QOI, dll.)</p>
         </div>
         <div className="controls">
           <span className="convert-label">Convert to:</span>
@@ -428,7 +460,7 @@ export function Converter() {
             <input
               className="file-input"
               type="file"
-              accept="image/jpeg,.jpg,.jpeg"
+              accept={ACCEPT_ATTRIBUTE}
               onChange={(event) => {
                 takeFile(event.target.files?.[0]);
                 event.target.value = "";
@@ -438,7 +470,7 @@ export function Converter() {
               <>
                 <img className="shot" src={source.url} alt="" />
                 <p className="file-meta">
-                  {source.file.name}
+                  {source.file.name} · {source.formatLabel}
                   {source.width > 0 ? ` · ${source.width}×${source.height} px` : ""} ·{" "}
                   {formatBytes(source.file.size)}
                 </p>
@@ -447,7 +479,7 @@ export function Converter() {
             ) : (
               <>
                 <FileGlyph />
-                <p className="drop-title">Drag & drop JPG file here</p>
+                <p className="drop-title">Drag &amp; drop IMAGE file here</p>
                 <p className="browse-line">atau Browse File</p>
               </>
             )}

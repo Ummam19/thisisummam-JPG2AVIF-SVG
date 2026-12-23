@@ -1,6 +1,4 @@
 import { createRootRoute, HeadContent, Outlet, Scripts } from "@tanstack/react-router";
-import { AuthProvider } from "@/lib/auth/provider";
-import { PreviewHostBridge } from "@/components/preview-host-bridge";
 import appCss from "../styles.css?url";
 import { useEffect } from "react";
 
@@ -14,7 +12,7 @@ function ClickSound() {
       if (!(target instanceof Element)) return;
 
       const button = target.closest(
-        'button, [role="button"], input[type="button"], input[type="submit"], input[type="reset"]'
+        'button, [role="button"], input[type="button"], input[type="submit"], input[type="reset"]',
       );
 
       if (!button) return;
@@ -32,7 +30,7 @@ function ClickSound() {
   return null;
 }
 
-const APP_NAME = "thisisummam";
+const APP_NAME = "Convert IMAGE to AVIF or SVG";
 
 const themeBoot = `try{if(localStorage.getItem("ummam-theme")==="light")document.documentElement.classList.add("light")}catch(e){}`;
 
@@ -41,10 +39,11 @@ export const Route = createRootRoute({
     meta: [
       { charSet: "utf-8" },
       { name: "viewport", content: "width=device-width, initial-scale=1" },
-      { title: APP_NAME },
+      { title: `${APP_NAME} — thisisummam` },
       {
         name: "description",
-        content: "Convert JPG to AVIF or SVG in the browser. thisisummam.",
+        content:
+          "Convert IMAGE (JPEG, PNG, WebP, AVIF, HEIC, TIFF, BMP, GIF, SVG, PSD, HDR, QOI, TGA, PNM & more) to AVIF or SVG in the browser. thisisummam.",
       },
       { name: "theme-color", content: "#000000" },
     ],
@@ -57,8 +56,6 @@ export const Route = createRootRoute({
         rel: "stylesheet",
         href: "https://fonts.googleapis.com/css2?family=Inter:wght@500;600;700;800&display=swap",
       },
-      { rel: "manifest", href: "/jpg2avif-svg/__grok/manifest.webmanifest" },
-      { rel: "apple-touch-icon", href: "/jpg2avif-svg/__grok/icon-180.png" },
     ],
   }),
   component: () => (
@@ -69,10 +66,7 @@ export const Route = createRootRoute({
       </head>
       <body>
         <ClickSound />
-        <PreviewHostBridge />
-        <AuthProvider>
-          <Outlet />
-        </AuthProvider>
+        <Outlet />
         <Scripts />
       </body>
     </html>
