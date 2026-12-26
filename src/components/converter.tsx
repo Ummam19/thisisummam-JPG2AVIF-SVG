@@ -1,6 +1,19 @@
-import { useEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
 import { flushSync } from "react-dom";
-import { Download, Link2, Moon, RefreshCw, RotateCcw, Sun, Unlink2 } from "lucide-react";
+import {
+  AlertCircle,
+  CheckCircle2,
+  Download,
+  Link2,
+  Moon,
+  Plus,
+  RefreshCw,
+  RotateCcw,
+  Sun,
+  Trash2,
+  Unlink2,
+  X,
+} from "lucide-react";
 import {
   ACCEPT_ATTRIBUTE,
   convertImage,
@@ -14,17 +27,24 @@ import {
   type OutputFormat,
   type ResizeOptions,
 } from "@/lib/convert";
+import { createZipBlob } from "@/lib/zip";
 
 type Theme = "dark" | "light";
 type Phase = "idle" | "converting" | "done" | "error";
 type RatioPreset = "original" | "1:1" | "1:2" | "2:1" | "4:3" | "16:9" | "9:16" | "free";
+type ItemStatus = "loading" | "ready" | "converting" | "done" | "error";
 
-type SourceFile = {
+type QueueItem = {
+  id: string;
   file: File;
-  url: string;
+  previewUrl: string | null;
   width: number;
   height: number;
   formatLabel: string;
+  status: ItemStatus;
+  previewFailed?: boolean;
+  error?: string;
+  result: ConvertedImage | null;
 };
 
 type ViewTransitionLike = {
@@ -36,6 +56,8 @@ type DocumentWithViewTransition = Document & {
   startViewTransition?: (updateCallback: () => void) => ViewTransitionLike;
 };
 
+const MAX_FILES = 50;
+const PREVIEW_CONCURRENCY = 3;
 const READY = "Output Preview / Ready for conversion";
 
 const RATIO_OPTIONS: { id: RatioPreset; label: string; value?: number }[] = [
@@ -49,13 +71,20 @@ const RATIO_OPTIONS: { id: RatioPreset; label: string; value?: number }[] = [
   { id: "free", label: "Bebas" },
 ];
 
-function getActiveRatio(preset: RatioPreset, src: SourceFile | null): number | null {
+function getActiveRatio(preset: RatioPreset, singleSource: QueueItem | null): number | null {
   if (preset === "free") return null;
   if (preset === "original") {
-    return src && src.height > 0 ? src.width / src.height : 1;
+    return singleSource && singleSource.height > 0
+      ? singleSource.width / singleSource.height
+      : 1;
   }
   const found = RATIO_OPTIONS.find((item) => item.id === preset);
   return found?.value ?? null;
+}
+
+function revokeItemUrls(item: QueueItem) {
+  if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+  if (item.result?.url) URL.revokeObjectURL(item.result.url);
 }
 
 function FileGlyph() {
@@ -82,22 +111,52 @@ function FileGlyph() {
 export function Converter() {
   const [format, setFormat] = useState<OutputFormat>("svg");
   const [theme, setTheme] = useState<Theme>("dark");
-  const [source, setSource] = useState<SourceFile | null>(null);
-  const [result, setResult] = useState<ConvertedImage | null>(null);
+  const [items, setItems] = useState<QueueItem[]>([]);
   const [phase, setPhase] = useState<Phase>("idle");
   const [message, setMessage] = useState(READY);
   const [hot, setHot] = useState(false);
+  const [progress, setProgress] = useState({ current: 0, total: 0 });
+  const [isZipping, setIsZipping] = useState(false);
 
   const [widthInput, setWidthInput] = useState("");
   const [heightInput, setHeightInput] = useState("");
   const [ratioPreset, setRatioPreset] = useState<RatioPreset>("original");
 
-  const sourceRef = useRef<SourceFile | null>(null);
-  const resultRef = useRef<ConvertedImage | null>(null);
-  const loadTokenRef = useRef(0);
+  const itemsRef = useRef<QueueItem[]>([]);
+  const idCounterRef = useRef(0);
+  const convertRunIdRef = useRef(0);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const activeThemeTimerRef = useRef<number | null>(null);
-  sourceRef.current = source;
-  resultRef.current = result;
+  itemsRef.current = items;
+
+  const isBatch = items.length > 1;
+  const singleSource = items.length === 1 ? items[0]! : null;
+
+  const doneItems = useMemo(
+    () => items.filter((item) => item.status === "done" && item.result !== null),
+    [items],
+  );
+  const errorItems = useMemo(
+    () => items.filter((item) => item.status === "error"),
+    [items],
+  );
+  const readyCount = useMemo(
+    () => items.filter((item) => !item.previewFailed && item.status !== "loading").length,
+    [items],
+  );
+  const loadingCount = useMemo(
+    () => items.filter((item) => item.status === "loading").length,
+    [items],
+  );
+
+  const batchSummary = useMemo(() => {
+    if (doneItems.length === 0) return null;
+    const totalInput = doneItems.reduce((sum, item) => sum + item.file.size, 0);
+    const totalOutput = doneItems.reduce((sum, item) => sum + (item.result?.bytes ?? 0), 0);
+    const savedPct =
+      totalInput > totalOutput ? Math.round((1 - totalOutput / totalInput) * 100) : 0;
+    return { totalInput, totalOutput, savedPct };
+  }, [doneItems]);
 
   useEffect(() => {
     const stored = window.localStorage.getItem("ummam-theme");
@@ -113,8 +172,10 @@ export function Converter() {
 
   useEffect(() => {
     return () => {
-      if (sourceRef.current?.url) URL.revokeObjectURL(sourceRef.current.url);
-      if (resultRef.current) URL.revokeObjectURL(resultRef.current.url);
+      convertRunIdRef.current++;
+      for (const item of itemsRef.current) {
+        revokeItemUrls(item);
+      }
       if (activeThemeTimerRef.current !== null) {
         window.clearTimeout(activeThemeTimerRef.current);
       }
@@ -163,7 +224,6 @@ export function Converter() {
       activeThemeTimerRef.current = null;
     }
 
-    // Smooth radial-gradient reveal using View Transitions API (both dark -> light and light -> dark)
     if (typeof doc.startViewTransition === "function") {
       root.dataset.themeDirection = next === "light" ? "to-light" : "to-dark";
       root.classList.add("is-theme-transitioning");
@@ -182,7 +242,6 @@ export function Converter() {
       return;
     }
 
-    // Fallback smooth radial-gradient wave for browsers without View Transitions API
     const wave = document.createElement("div");
     wave.className =
       next === "light" ? "theme-fallback-wave is-to-light" : "theme-fallback-wave is-to-dark";
@@ -205,77 +264,256 @@ export function Converter() {
     }, 820);
   }
 
-  function clearResult() {
-    setResult((prev) => {
-      if (prev) URL.revokeObjectURL(prev.url);
-      return null;
-    });
+  function openFilePicker() {
+    if (phase === "converting") return;
+    fileInputRef.current?.click();
+  }
+
+  function clearResults(resetStatus = true) {
+    setItems((prev) =>
+      prev.map((item) => {
+        if (item.result?.url) URL.revokeObjectURL(item.result.url);
+        if (item.previewFailed || item.status === "loading") {
+          return { ...item, result: null };
+        }
+        return {
+          ...item,
+          result: null,
+          status: resetStatus ? "ready" : item.status,
+          error: resetStatus ? undefined : item.error,
+        };
+      }),
+    );
   }
 
   function markDirty() {
-    clearResult();
+    clearResults(true);
+    setProgress({ current: 0, total: 0 });
     if (phase !== "converting") {
       setPhase("idle");
       setMessage(READY);
     }
   }
 
-  async function takeFile(file: File | undefined) {
-    if (!file) return;
-    if (!isSupportedImage(file)) {
+  async function takeFiles(fileList: FileList | File[] | null | undefined) {
+    if (!fileList || phase === "converting") return;
+    const incoming = Array.from(fileList);
+    if (incoming.length === 0) return;
+
+    const currentCount = itemsRef.current.length;
+    const remaining = MAX_FILES - currentCount;
+
+    if (remaining <= 0) {
       setPhase("error");
-      setMessage("Format file tidak dikenali sebagai gambar yang didukung.");
+      setMessage(`Maksimal ${MAX_FILES} file. Hapus beberapa file dulu untuk menambah yang baru.`);
       return;
     }
 
-    const token = ++loadTokenRef.current;
-    const formatLabel = getFormatLabel(file);
-
-    clearResult();
-    setPhase("idle");
-    setMessage(`Membaca ${formatLabel}…`);
-
-    try {
-      const preview = await preparePreview(file);
-      if (loadTokenRef.current !== token) {
-        URL.revokeObjectURL(preview.url);
-        return;
+    const supported: File[] = [];
+    let unsupportedCount = 0;
+    for (const file of incoming) {
+      if (isSupportedImage(file)) {
+        supported.push(file);
+      } else {
+        unsupportedCount++;
       }
-      setSource((prev) => {
-        if (prev?.url) URL.revokeObjectURL(prev.url);
-        return {
-          file,
-          url: preview.url,
-          width: preview.width,
-          height: preview.height,
-          formatLabel: preview.formatLabel,
-        };
-      });
-      setRatioPreset("original");
-      setWidthInput(String(preview.width));
-      setHeightInput(String(preview.height));
-      setMessage(READY);
-    } catch (error) {
-      if (loadTokenRef.current !== token) return;
-      setSource((prev) => {
-        if (prev?.url) URL.revokeObjectURL(prev.url);
-        return null;
-      });
-      setWidthInput("");
-      setHeightInput("");
+    }
+
+    if (supported.length === 0) {
       setPhase("error");
       setMessage(
-        error instanceof Error
-          ? error.message
-          : `Gagal membaca file ${formatLabel}.`,
+        incoming.length === 1
+          ? "Format file tidak dikenali sebagai gambar yang didukung."
+          : "Tidak ada file dengan format gambar yang didukung.",
       );
+      return;
     }
+
+    const accepted = supported.slice(0, remaining);
+    const overflowCount = supported.length - accepted.length;
+    const nextTotal = currentCount + accepted.length;
+
+    const newItems: QueueItem[] = accepted.map((file) => ({
+      id: `img-${++idCounterRef.current}`,
+      file,
+      previewUrl: null,
+      width: 0,
+      height: 0,
+      formatLabel: getFormatLabel(file),
+      status: "loading",
+      result: null,
+    }));
+
+    setItems((prev) => {
+      const resetPrev = prev.map((item) => {
+        if (item.result?.url) URL.revokeObjectURL(item.result.url);
+        return {
+          ...item,
+          result: null,
+          status: item.previewFailed ? "error" : item.status === "loading" ? "loading" : "ready",
+          error: item.previewFailed ? item.error : undefined,
+        };
+      });
+      return [...resetPrev, ...newItems];
+    });
+
+    // Clear fixed pixel inputs when switching into multi-file mode so each image keeps its own size
+    if (nextTotal > 1) {
+      setRatioPreset("original");
+      setWidthInput("");
+      setHeightInput("");
+    }
+
+    setPhase("idle");
+    const notices: string[] = [];
+    if (overflowCount > 0) {
+      notices.push(`batas maks. ${MAX_FILES} file (${overflowCount} file dilewati)`);
+    }
+    if (unsupportedCount > 0) {
+      notices.push(`${unsupportedCount} format tidak didukung dilewati`);
+    }
+    setMessage(
+      notices.length > 0
+        ? `Membaca ${accepted.length} file… (${notices.join(", ")})`
+        : `Membaca ${accepted.length} file…`,
+    );
+
+    // Process previews with bounded concurrency so 50 files stay responsive
+    let cursor = 0;
+    let firstLoaded: { width: number; height: number } | null = null;
+
+    const worker = async () => {
+      while (cursor < newItems.length) {
+        const current = newItems[cursor++];
+        if (!current) break;
+
+        try {
+          const preview = await preparePreview(current.file);
+          const stillExists = itemsRef.current.some((item) => item.id === current.id);
+          if (!stillExists) {
+            URL.revokeObjectURL(preview.url);
+            continue;
+          }
+
+          if (!firstLoaded) {
+            firstLoaded = { width: preview.width, height: preview.height };
+          }
+
+          setItems((prev) =>
+            prev.map((item) =>
+              item.id === current.id
+                ? {
+                    ...item,
+                    previewUrl: preview.url,
+                    width: preview.width,
+                    height: preview.height,
+                    formatLabel: preview.formatLabel,
+                    status: "ready",
+                    previewFailed: false,
+                    error: undefined,
+                  }
+                : item,
+            ),
+          );
+        } catch (error) {
+          const errText =
+            error instanceof Error
+              ? error.message
+              : `Gagal membaca file ${current.formatLabel}.`;
+          setItems((prev) =>
+            prev.map((item) =>
+              item.id === current.id
+                ? {
+                    ...item,
+                    status: "error",
+                    previewFailed: true,
+                    error: errText,
+                  }
+                : item,
+            ),
+          );
+        }
+      }
+    };
+
+    const workerCount = Math.min(PREVIEW_CONCURRENCY, newItems.length);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+
+    if (itemsRef.current.length === 1 && firstLoaded) {
+      setRatioPreset("original");
+      setWidthInput(String(firstLoaded.width));
+      setHeightInput(String(firstLoaded.height));
+    }
+
+    if (itemsRef.current.length === 1 && itemsRef.current[0]?.previewFailed) {
+      setPhase("error");
+      setMessage(itemsRef.current[0].error || "Gagal membaca file gambar.");
+    } else if (notices.length > 0) {
+      setMessage(`${itemsRef.current.length} file siap · ${notices.join(" · ")}`);
+    } else {
+      setMessage(READY);
+    }
+  }
+
+  function removeItem(id: string) {
+    if (phase === "converting") return;
+    const prevList = itemsRef.current;
+    const target = prevList.find((item) => item.id === id);
+    if (target) revokeItemUrls(target);
+
+    const nextList = prevList.filter((item) => item.id !== id);
+    setItems(nextList);
+
+    if (nextList.length === 0) {
+      setWidthInput("");
+      setHeightInput("");
+      setRatioPreset("original");
+      setProgress({ current: 0, total: 0 });
+      setPhase("idle");
+      setMessage(READY);
+    } else if (nextList.length === 1) {
+      const only = nextList[0]!;
+      if (only.width > 0 && only.height > 0) {
+        setRatioPreset("original");
+        setWidthInput(String(only.width));
+        setHeightInput(String(only.height));
+      }
+      if (only.status === "done" && only.result) {
+        setPhase("done");
+        const saved =
+          only.file.size > only.result.bytes
+            ? ` · ${Math.round((1 - only.result.bytes / only.file.size) * 100)}% lebih kecil`
+            : "";
+        setMessage(
+          `Output Preview / ${only.result.width}×${only.result.height} · ${formatBytes(only.result.bytes)}${saved}`,
+        );
+      } else {
+        setPhase(only.previewFailed ? "error" : "idle");
+        setMessage(only.previewFailed ? only.error || "Gagal membaca file." : READY);
+      }
+    }
+  }
+
+  function clearAll() {
+    convertRunIdRef.current++;
+    for (const item of itemsRef.current) {
+      revokeItemUrls(item);
+    }
+    setItems([]);
+    setWidthInput("");
+    setHeightInput("");
+    setRatioPreset("original");
+    setProgress({ current: 0, total: 0 });
+    setPhase("idle");
+    setIsZipping(false);
+    setMessage(READY);
   }
 
   function chooseFormat(next: OutputFormat) {
     if (phase === "converting" || next === format) return;
     setFormat(next);
-    clearResult();
+    clearResults(true);
+    setProgress({ current: 0, total: 0 });
     setPhase("idle");
     setMessage(READY);
   }
@@ -283,8 +521,10 @@ export function Converter() {
   function onWidthChange(raw: string) {
     setWidthInput(raw);
     const w = Number(raw);
-    const ratio = getActiveRatio(ratioPreset, source);
-    if (ratio && raw !== "" && Number.isFinite(w) && w > 0) {
+    const ratio = getActiveRatio(ratioPreset, singleSource);
+    if (!isBatch && ratio && raw !== "" && Number.isFinite(w) && w > 0) {
+      setHeightInput(String(Math.max(1, Math.round(w / ratio))));
+    } else if (isBatch && ratioPreset !== "original" && ratio && raw !== "" && Number.isFinite(w) && w > 0) {
       setHeightInput(String(Math.max(1, Math.round(w / ratio))));
     }
     markDirty();
@@ -293,8 +533,10 @@ export function Converter() {
   function onHeightChange(raw: string) {
     setHeightInput(raw);
     const h = Number(raw);
-    const ratio = getActiveRatio(ratioPreset, source);
-    if (ratio && raw !== "" && Number.isFinite(h) && h > 0) {
+    const ratio = getActiveRatio(ratioPreset, singleSource);
+    if (!isBatch && ratio && raw !== "" && Number.isFinite(h) && h > 0) {
+      setWidthInput(String(Math.max(1, Math.round(h * ratio))));
+    } else if (isBatch && ratioPreset !== "original" && ratio && raw !== "" && Number.isFinite(h) && h > 0) {
       setWidthInput(String(Math.max(1, Math.round(h * ratio))));
     }
     markDirty();
@@ -302,8 +544,8 @@ export function Converter() {
 
   function chooseRatio(next: RatioPreset) {
     setRatioPreset(next);
-    const ratio = getActiveRatio(next, source);
-    if (ratio) {
+    const ratio = getActiveRatio(next, singleSource);
+    if (ratio && (!isBatch || next !== "original")) {
       const w = Number(widthInput);
       const h = Number(heightInput);
       if (widthInput !== "" && Number.isFinite(w) && w > 0) {
@@ -320,20 +562,39 @@ export function Converter() {
   }
 
   function resetSize() {
-    if (!source || source.width <= 0 || source.height <= 0) return;
+    if (isBatch) {
+      setRatioPreset("original");
+      setWidthInput("");
+      setHeightInput("");
+      markDirty();
+      return;
+    }
+    if (!singleSource || singleSource.width <= 0 || singleSource.height <= 0) return;
     setRatioPreset("original");
-    setWidthInput(String(source.width));
-    setHeightInput(String(source.height));
+    setWidthInput(String(singleSource.width));
+    setHeightInput(String(singleSource.height));
     markDirty();
   }
 
   async function onConvert() {
-    if (!source) {
+    if (items.length === 0) {
       setPhase("error");
       setMessage("Drag & drop file gambar dulu, atau Browse File.");
       return;
     }
     if (phase === "converting") return;
+    if (loadingCount > 0) {
+      setPhase("error");
+      setMessage("Tunggu sebentar sampai semua file selesai dibaca.");
+      return;
+    }
+
+    const targets = items.filter((item) => !item.previewFailed);
+    if (targets.length === 0) {
+      setPhase("error");
+      setMessage("Tidak ada file gambar valid yang bisa dikonversi.");
+      return;
+    }
 
     let resize: ResizeOptions | undefined;
     if (widthInput !== "" || heightInput !== "") {
@@ -354,36 +615,139 @@ export function Converter() {
       resize = { width: w, height: h };
     }
 
+    const runId = ++convertRunIdRef.current;
     setPhase("converting");
-    setMessage(`Converting to ${format.toUpperCase()}…`);
-    clearResult();
-    try {
-      const converted = await convertImage(source.file, format, resize);
-      setResult(converted);
-      setPhase("done");
-      const saved =
-        source.file.size > converted.bytes
-          ? ` · ${Math.round((1 - converted.bytes / source.file.size) * 100)}% lebih kecil`
-          : "";
-      setMessage(
-        `Output Preview / ${converted.width}×${converted.height} · ${formatBytes(converted.bytes)}${saved}`,
+    setProgress({ current: 0, total: targets.length });
+    setMessage(
+      targets.length === 1
+        ? `Converting to ${format.toUpperCase()}…`
+        : `Converting 0 / ${targets.length} to ${format.toUpperCase()}…`,
+    );
+
+    clearResults(true);
+
+    let successCount = 0;
+    let failCount = 0;
+    let totalIn = 0;
+    let totalOut = 0;
+
+    for (let i = 0; i < targets.length; i++) {
+      if (convertRunIdRef.current !== runId) return;
+      const target = targets[i]!;
+
+      setProgress({ current: i + 1, total: targets.length });
+      if (targets.length > 1) {
+        setMessage(`Converting ${i + 1} / ${targets.length} · ${target.file.name}…`);
+      }
+
+      setItems((prev) =>
+        prev.map((item) =>
+          item.id === target.id
+            ? { ...item, status: "converting", error: undefined }
+            : item,
+        ),
       );
-    } catch (error) {
-      setPhase("error");
-      setMessage(
-        error instanceof Error
-          ? error.message
-          : "Konversi gagal. Coba file gambar lain.",
-      );
+
+      try {
+        const converted = await convertImage(target.file, format, resize);
+        if (convertRunIdRef.current !== runId) {
+          URL.revokeObjectURL(converted.url);
+          return;
+        }
+        successCount++;
+        totalIn += target.file.size;
+        totalOut += converted.bytes;
+
+        setItems((prev) =>
+          prev.map((item) =>
+            item.id === target.id
+              ? { ...item, status: "done", result: converted, error: undefined }
+              : item,
+          ),
+        );
+
+        if (targets.length === 1) {
+          const saved =
+            target.file.size > converted.bytes
+              ? ` · ${Math.round((1 - converted.bytes / target.file.size) * 100)}% lebih kecil`
+              : "";
+          setPhase("done");
+          setMessage(
+            `Output Preview / ${converted.width}×${converted.height} · ${formatBytes(converted.bytes)}${saved}`,
+          );
+        }
+      } catch (error) {
+        if (convertRunIdRef.current !== runId) return;
+        failCount++;
+        const errText =
+          error instanceof Error ? error.message : "Konversi gagal. Coba file gambar lain.";
+        setItems((prev) =>
+          prev.map((item) =>
+            item.id === target.id
+              ? { ...item, status: "error", error: errText, result: null }
+              : item,
+          ),
+        );
+        if (targets.length === 1) {
+          setPhase("error");
+          setMessage(errText);
+        }
+      }
+    }
+
+    if (convertRunIdRef.current !== runId) return;
+
+    if (targets.length > 1) {
+      if (successCount === 0) {
+        setPhase("error");
+        setMessage(`Semua ${failCount} file gagal dikonversi.`);
+      } else {
+        setPhase("done");
+        const savedText =
+          totalIn > totalOut
+            ? ` · hemat ${Math.round((1 - totalOut / totalIn) * 100)}%`
+            : "";
+        const failText = failCount > 0 ? ` · ${failCount} gagal` : "";
+        setMessage(`${successCount} selesai${failText} · ${formatBytes(totalOut)}${savedText}`);
+      }
     }
   }
 
-  function onDownload() {
-    if (!result || !source) return;
-    downloadBlob(result.blob, outputName(source.file.name, format));
+  function onDownloadSingle(item: QueueItem) {
+    if (!item.result) return;
+    downloadBlob(item.result.blob, outputName(item.file.name, format));
+  }
+
+  async function onDownload() {
+    if (doneItems.length === 0 || isZipping) return;
+
+    if (doneItems.length === 1) {
+      onDownloadSingle(doneItems[0]!);
+      return;
+    }
+
+    setIsZipping(true);
+    try {
+      const zipBlob = await createZipBlob(
+        doneItems.map((item) => ({
+          name: outputName(item.file.name, format),
+          blob: item.result!.blob,
+        })),
+      );
+      downloadBlob(zipBlob, `thisisummam-converted-${format}-${doneItems.length}files.zip`);
+    } catch (error) {
+      setMessage(
+        error instanceof Error ? error.message : "Gagal membuat arsip ZIP untuk download.",
+      );
+    } finally {
+      setIsZipping(false);
+    }
   }
 
   const isLocked = ratioPreset !== "free";
+  const canDownload = doneItems.length > 0 && phase !== "converting" && !isZipping;
+  const progressPct =
+    progress.total > 0 ? Math.round((progress.current / progress.total) * 100) : 0;
 
   return (
     <main className="app">
@@ -442,8 +806,14 @@ export function Converter() {
 
       <section className="stage">
         <div className="panel">
-          <label
-            className={hot ? "dropzone is-hot" : "dropzone"}
+          <div
+            className={[
+              "dropzone",
+              hot ? "is-hot" : "",
+              isBatch ? "is-batch" : "",
+            ]
+              .filter(Boolean)
+              .join(" ")}
             onDragOver={(event) => {
               event.preventDefault();
               setHot(true);
@@ -454,56 +824,293 @@ export function Converter() {
             onDrop={(event) => {
               event.preventDefault();
               setHot(false);
-              takeFile(event.dataTransfer.files[0]);
+              takeFiles(event.dataTransfer.files);
+            }}
+            onClick={() => {
+              if (!isBatch) openFilePicker();
+            }}
+            role={!isBatch ? "button" : undefined}
+            tabIndex={!isBatch ? 0 : undefined}
+            onKeyDown={(event) => {
+              if (!isBatch && (event.key === "Enter" || event.key === " ")) {
+                event.preventDefault();
+                openFilePicker();
+              }
             }}
           >
             <input
+              ref={fileInputRef}
               className="file-input"
               type="file"
               accept={ACCEPT_ATTRIBUTE}
+              multiple
               onChange={(event) => {
-                takeFile(event.target.files?.[0]);
+                takeFiles(event.target.files);
                 event.target.value = "";
               }}
             />
-            {source ? (
-              <>
-                <img className="shot" src={source.url} alt="" />
-                <p className="file-meta">
-                  {source.file.name} · {source.formatLabel}
-                  {source.width > 0 ? ` · ${source.width}×${source.height} px` : ""} ·{" "}
-                  {formatBytes(source.file.size)}
-                </p>
-                <p className="browse-line">atau Browse File</p>
-              </>
-            ) : (
+
+            {items.length === 0 && (
               <>
                 <FileGlyph />
-                <p className="drop-title">Drag &amp; drop IMAGE file here</p>
+                <p className="drop-title">Drag &amp; drop IMAGE files here</p>
                 <p className="browse-line">atau Browse File</p>
+                <span className="batch-hint">Maks. {MAX_FILES} file sekaligus</span>
               </>
             )}
-          </label>
+
+            {singleSource && (
+              <>
+                <button
+                  type="button"
+                  className="single-remove-btn"
+                  aria-label="Hapus file"
+                  title="Hapus file"
+                  disabled={phase === "converting"}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    removeItem(singleSource.id);
+                  }}
+                >
+                  <X size={16} strokeWidth={2.4} />
+                </button>
+                {singleSource.previewUrl ? (
+                  <img className="shot" src={singleSource.previewUrl} alt="" />
+                ) : (
+                  <FileGlyph />
+                )}
+                <p className="file-meta">
+                  {singleSource.file.name} · {singleSource.formatLabel}
+                  {singleSource.width > 0
+                    ? ` · ${singleSource.width}×${singleSource.height} px`
+                    : ""}{" "}
+                  · {formatBytes(singleSource.file.size)}
+                </p>
+                <p className="browse-line">atau tambah file (maks. {MAX_FILES})</p>
+              </>
+            )}
+
+            {isBatch && (
+              <div className="batch-wrap">
+                <div className="batch-head">
+                  <span className="batch-count">
+                    {items.length} / {MAX_FILES} file
+                  </span>
+                  <div className="batch-head-actions">
+                    <button
+                      type="button"
+                      className="batch-pill-btn"
+                      disabled={phase === "converting" || items.length >= MAX_FILES}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        openFilePicker();
+                      }}
+                    >
+                      <Plus size={14} strokeWidth={2.4} />
+                      <span>Tambah</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="batch-pill-btn is-danger"
+                      disabled={phase === "converting"}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        clearAll();
+                      }}
+                    >
+                      <Trash2 size={14} strokeWidth={2.2} />
+                      <span>Hapus Semua</span>
+                    </button>
+                  </div>
+                </div>
+
+                <ul className="batch-list" aria-label="Daftar file gambar">
+                  {items.map((item) => (
+                    <li
+                      key={item.id}
+                      className={
+                        item.status === "error"
+                          ? "batch-item is-error"
+                          : item.status === "done"
+                            ? "batch-item is-done"
+                            : "batch-item"
+                      }
+                    >
+                      <div className="batch-thumb">
+                        {item.previewUrl ? (
+                          <img src={item.previewUrl} alt="" />
+                        ) : (
+                          <span className="batch-thumb-fallback">{item.formatLabel.slice(0, 4)}</span>
+                        )}
+                      </div>
+                      <div className="batch-info">
+                        <span className="batch-name" title={item.file.name}>
+                          {item.file.name}
+                        </span>
+                        <span className="batch-meta">
+                          {item.formatLabel}
+                          {item.width > 0 ? ` · ${item.width}×${item.height}` : ""} ·{" "}
+                          {formatBytes(item.file.size)}
+                        </span>
+                        {item.previewFailed && item.error && (
+                          <span className="batch-item-error">{item.error}</span>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        className="batch-icon-btn"
+                        aria-label={`Hapus ${item.file.name}`}
+                        title="Hapus file"
+                        disabled={phase === "converting"}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          removeItem(item.id);
+                        }}
+                      >
+                        <X size={14} strokeWidth={2.3} />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="panel">
-          <div className={phase === "converting" ? "output is-busy" : "output"}>
-            <h2 className="output-title">Output</h2>
-            {result ? (
-              <div className="output-frame">
-                <img src={result.url} alt={`Pratinjau ${format.toUpperCase()}`} />
-              </div>
+          <div
+            className={[
+              "output",
+              phase === "converting" ? "is-busy" : "",
+              isBatch ? "is-batch" : "",
+            ]
+              .filter(Boolean)
+              .join(" ")}
+          >
+            {!isBatch ? (
+              <>
+                <h2 className="output-title">Output</h2>
+                {singleSource?.result ? (
+                  <div className="output-frame">
+                    <img
+                      src={singleSource.result.url}
+                      alt={`Pratinjau ${format.toUpperCase()}`}
+                    />
+                  </div>
+                ) : (
+                  <div className="output-marks" aria-hidden="true">
+                    <div className="format-mark">AVIF/SVG</div>
+                    <div className="output-dl">
+                      <Download size={46} strokeWidth={1.75} />
+                    </div>
+                  </div>
+                )}
+                <p
+                  className={phase === "error" ? "output-caption is-error" : "output-caption"}
+                  aria-live="polite"
+                >
+                  {message}
+                </p>
+              </>
             ) : (
-              <div className="output-marks" aria-hidden="true">
-                <div className="format-mark">AVIF/SVG</div>
-                <div className="output-dl">
-                  <Download size={46} strokeWidth={1.75} />
+              <div className="batch-wrap">
+                <div className="batch-head">
+                  <h2 className="batch-output-title">Output</h2>
+                  <span
+                    className={phase === "error" ? "batch-status is-error" : "batch-status"}
+                    aria-live="polite"
+                  >
+                    {phase === "converting" && `${progress.current}/${progress.total} · ${progressPct}%`}
+                    {phase === "done" && `${doneItems.length} selesai${errorItems.length > 0 ? ` · ${errorItems.length} gagal` : ""}`}
+                    {phase === "idle" && `${readyCount} siap dikonversi`}
+                    {phase === "error" && "Perlu dicek"}
+                  </span>
                 </div>
+
+                {phase === "converting" && (
+                  <div className="batch-progress" role="progressbar" aria-valuenow={progressPct} aria-valuemin={0} aria-valuemax={100}>
+                    <div className="batch-progress-fill" style={{ width: `${progressPct}%` }} />
+                  </div>
+                )}
+
+                <ul className="batch-list" aria-label="Hasil konversi">
+                  {items.map((item) => {
+                    const outName = outputName(item.file.name, format);
+                    const savedPct =
+                      item.result && item.file.size > item.result.bytes
+                        ? Math.round((1 - item.result.bytes / item.file.size) * 100)
+                        : 0;
+                    return (
+                      <li
+                        key={item.id}
+                        className={
+                          item.status === "error"
+                            ? "batch-item is-error"
+                            : item.status === "done"
+                              ? "batch-item is-done"
+                              : "batch-item"
+                        }
+                      >
+                        <div className="batch-thumb is-checker">
+                          {item.result ? (
+                            <img src={item.result.url} alt="" />
+                          ) : item.status === "converting" ? (
+                            <RefreshCw size={16} strokeWidth={2.2} className="spin" />
+                          ) : item.status === "error" ? (
+                            <AlertCircle size={16} strokeWidth={2.2} className="is-err-icon" />
+                          ) : (
+                            <span className="batch-thumb-fallback">{format.toUpperCase()}</span>
+                          )}
+                        </div>
+                        <div className="batch-info">
+                          <span className="batch-name" title={outName}>
+                            {outName}
+                          </span>
+                          <span className="batch-meta">
+                            {item.status === "done" && item.result && (
+                              <>
+                                {item.result.width}×{item.result.height} ·{" "}
+                                {formatBytes(item.result.bytes)}
+                                {savedPct > 0 ? ` · -${savedPct}%` : ""}
+                              </>
+                            )}
+                            {item.status === "converting" && "Mengonversi…"}
+                            {item.status === "loading" && "Membaca file…"}
+                            {item.status === "ready" && "Menunggu konversi"}
+                            {item.status === "error" && (item.error || "Gagal")}
+                          </span>
+                        </div>
+                        {item.status === "done" && item.result ? (
+                          <button
+                            type="button"
+                            className="batch-icon-btn is-dl"
+                            aria-label={`Download ${outName}`}
+                            title={`Download ${outName}`}
+                            onClick={() => onDownloadSingle(item)}
+                          >
+                            <Download size={14} strokeWidth={2.3} />
+                          </button>
+                        ) : item.status === "done" ? (
+                          <CheckCircle2 size={15} />
+                        ) : null}
+                      </li>
+                    );
+                  })}
+                </ul>
+
+                <p
+                  className={phase === "error" ? "batch-footer-msg is-error" : "batch-footer-msg"}
+                  aria-live="polite"
+                >
+                  {message}
+                  {phase === "done" && batchSummary && batchSummary.savedPct > 0 && (
+                    <span className="batch-saved-pill">
+                      -{batchSummary.savedPct}%
+                    </span>
+                  )}
+                </p>
               </div>
             )}
-            <p className={phase === "error" ? "output-caption is-error" : "output-caption"} aria-live="polite">
-              {message}
-            </p>
           </div>
         </div>
       </section>
@@ -511,9 +1118,16 @@ export function Converter() {
       <section className="resize-bar" aria-label="Pengaturan ukuran piksel dan rasio">
         <div className="resize-head">
           <span className="resize-title">Ukuran &amp; Rasio</span>
-          {source && source.width > 0 && (
+          {singleSource && singleSource.width > 0 && (
             <span className="resize-orig">
-              Asli: {source.width}×{source.height} px
+              Asli: {singleSource.width}×{singleSource.height} px
+            </span>
+          )}
+          {isBatch && (
+            <span className="resize-orig">
+              {widthInput !== "" || heightInput !== ""
+                ? `Berlaku untuk semua ${items.length} file`
+                : "Kosongkan untuk ukuran asli tiap file"}
             </span>
           )}
         </div>
@@ -527,7 +1141,7 @@ export function Converter() {
                 className="resize-input"
                 min={1}
                 max={8192}
-                placeholder="Lebar"
+                placeholder={isBatch ? "Asli" : "Lebar"}
                 value={widthInput}
                 onChange={(event) => onWidthChange(event.target.value)}
               />
@@ -540,7 +1154,11 @@ export function Converter() {
               title={isLocked ? "Rasio terkunci" : "Rasio bebas"}
               onClick={toggleLock}
             >
-              {isLocked ? <Link2 size={16} strokeWidth={2.2} /> : <Unlink2 size={16} strokeWidth={2.2} />}
+              {isLocked ? (
+                <Link2 size={16} strokeWidth={2.2} />
+              ) : (
+                <Unlink2 size={16} strokeWidth={2.2} />
+              )}
             </button>
             <label className="resize-field">
               <span>Tinggi (px)</span>
@@ -549,7 +1167,7 @@ export function Converter() {
                 className="resize-input"
                 min={1}
                 max={8192}
-                placeholder="Tinggi"
+                placeholder={isBatch ? "Asli" : "Tinggi"}
                 value={heightInput}
                 onChange={(event) => onHeightChange(event.target.value)}
               />
@@ -558,7 +1176,9 @@ export function Converter() {
               type="button"
               className="resize-reset"
               onClick={resetSize}
-              disabled={!source || source.width <= 0}
+              disabled={
+                items.length === 0 || (!isBatch && (!singleSource || singleSource.width <= 0))
+              }
               title="Kembalikan ke ukuran asli"
             >
               <RotateCcw size={15} strokeWidth={2.2} />
@@ -583,17 +1203,40 @@ export function Converter() {
       </section>
 
       <div className="actions">
-        <button type="button" className="action action-convert" onClick={onConvert} disabled={phase === "converting"}>
-          <span>Convert</span>
-          <RefreshCw size={20} strokeWidth={2.25} className={phase === "converting" ? "spin" : undefined} />
+        <button
+          type="button"
+          className="action action-convert"
+          onClick={onConvert}
+          disabled={phase === "converting"}
+        >
+          <span>
+            {phase === "converting"
+              ? isBatch
+                ? `Converting (${progress.current}/${progress.total})…`
+                : "Converting…"
+              : isBatch
+                ? `Convert All (${readyCount || items.length})`
+                : "Convert"}
+          </span>
+          <RefreshCw
+            size={20}
+            strokeWidth={2.25}
+            className={phase === "converting" ? "spin" : undefined}
+          />
         </button>
         <button
           type="button"
-          className={result ? "action action-download is-ready" : "action action-download"}
+          className={canDownload ? "action action-download is-ready" : "action action-download"}
           onClick={onDownload}
-          disabled={!result}
+          disabled={!canDownload}
         >
-          <span>Download</span>
+          <span>
+            {isZipping
+              ? "Menyiapkan ZIP…"
+              : doneItems.length > 1
+                ? `Download All (${doneItems.length} · ZIP)`
+                : "Download"}
+          </span>
           <Download size={20} strokeWidth={2.25} />
         </button>
       </div>
